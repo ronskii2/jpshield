@@ -1,0 +1,173 @@
+use jpshield::dns_audit::evaluate_dns_records;
+use jpshield::model::AuditFinding;
+use jpshield::supply_chain::{analyze_supply_chain, registrable_domain};
+use jpshield::web_audit::analyze_web_hygiene;
+use reqwest::header::{HeaderMap, HeaderValue};
+use url::Url;
+
+#[test]
+fn test_japanese_registrable_domains() {
+    assert_eq!(registrable_domain("shop.example.co.jp"), "example.co.jp");
+    assert_eq!(registrable_domain("www.city.osaka.lg.jp"), "osaka.lg.jp");
+    assert_eq!(registrable_domain("cdn.x-mathai.com"), "x-mathai.com");
+}
+
+#[test]
+fn test_vulnerable_eccube_and_karte_supply_chain() {
+    let mut headers = HeaderMap::new();
+    headers.insert("server", HeaderValue::from_static("Apache/2.4.58"));
+    headers.insert("x-powered-by", HeaderValue::from_static("PHP/8.1.27"));
+    headers.append(
+        "set-cookie",
+        HeaderValue::from_static("eccube=abc123; path=/"),
+    );
+
+    let html = r#"
+    <!doctype html>
+    <html>
+      <head>
+        <meta name="generator" content="EC-CUBE 4.2">
+        <script src="https://cdn-blocks.karte.io/12345/builder.js"></script>
+        <script src="https://www.googletagmanager.com/gtm.js?id=GTM-XXXX"></script>
+        <script src="https://js.pay.jp/v2/pay.js"></script>
+        <script src="https://cdn.jsdelivr.net/npm/jquery@3.7.1/dist/jquery.min.js"></script>
+        <script src="/html/template/default/assets/js/app.js"></script>
+      </head>
+      <body>shop</body>
+    </html>
+    "#;
+
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let (web, web_pillar) = analyze_web_hygiene(
+        "https://shop.example.co.jp/",
+        200,
+        &headers,
+        html,
+        &mut findings,
+    );
+    assert!(web.detected_stack.contains(&"EC-CUBE".to_string()));
+    assert!(web.detected_stack.contains(&"PHP".to_string()));
+    assert!(!web.csp_present);
+    assert!(!web.insecure_cookies.is_empty());
+    assert!(web_pillar.score < 10);
+
+    let url = Url::parse("https://shop.example.co.jp/").unwrap();
+    let (sc, sc_pillar) =
+        analyze_supply_chain(&url, html, web.csp_restricts_scripts, &mut findings);
+    assert_eq!(sc.total_external_scripts, 4);
+    assert_eq!(sc.external_scripts_with_sri, 0);
+    let vendor_names: Vec<&str> = sc
+        .recognized_vendors
+        .iter()
+        .map(|v| v.vendor.as_str())
+        .collect();
+    assert!(vendor_names.contains(&"Plaid KARTE"));
+    assert!(vendor_names.contains(&"Google Tag Manager"));
+    assert!(vendor_names.contains(&"PAY.JP"));
+    assert!(vendor_names.contains(&"jsDelivr CDN"));
+    assert!(sc_pillar.score <= 10);
+    assert!(findings
+        .iter()
+        .any(|f| f.id == "supply-chain-no-csp-script-src"));
+    assert!(findings
+        .iter()
+        .any(|f| f.id == "supply-chain-cdn-missing-sri"));
+    assert!(findings.iter().any(|f| f.id == "web-version-disclosure"));
+    assert!(findings.iter().any(|f| f.id == "web-insecure-cookies"));
+}
+
+#[test]
+fn test_hardened_site_scores_full_marks() {
+    let mut headers = HeaderMap::new();
+    headers.insert("server", HeaderValue::from_static("cloudflare"));
+    headers.insert(
+        "strict-transport-security",
+        HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+    );
+    headers.insert(
+        "content-security-policy",
+        HeaderValue::from_static("default-src 'self'; script-src 'self'; frame-ancestors 'self'"),
+    );
+    headers.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        "referrer-policy",
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        "permissions-policy",
+        HeaderValue::from_static("geolocation=()"),
+    );
+    headers.append(
+        "set-cookie",
+        HeaderValue::from_static("session_id=xyz; Path=/; Secure; HttpOnly; SameSite=Lax"),
+    );
+
+    let html = r#"
+    <html><head>
+      <script src="https://cdn.jsdelivr.net/npm/app.js" integrity="sha384-abc123" crossorigin="anonymous"></script>
+    </head><body>ok</body></html>
+    "#;
+
+    let mut findings = Vec::new();
+    let (web, web_pillar) = analyze_web_hygiene(
+        "https://secure.example.jp/",
+        200,
+        &headers,
+        html,
+        &mut findings,
+    );
+    assert_eq!(web_pillar.score, 25);
+    assert!(web.csp_restricts_scripts);
+
+    let url = Url::parse("https://secure.example.jp/").unwrap();
+    let (sc, sc_pillar) =
+        analyze_supply_chain(&url, html, web.csp_restricts_scripts, &mut findings);
+    assert_eq!(sc.external_scripts_with_sri, 1);
+    assert_eq!(sc_pillar.score, 25);
+    assert!(
+        findings.is_empty(),
+        "expected 0 findings, got {:?}",
+        findings
+    );
+}
+
+#[test]
+fn test_dns_japanese_mail_contractors_and_policies() {
+    let mut findings = Vec::new();
+    let (dns, pillar) = evaluate_dns_records(
+        "corp.example.co.jp",
+        Some(
+            "v=spf1 include:_spf.google.com include:spf.arara.com include:sendgrid.net ~all"
+                .to_string(),
+        ),
+        Some("v=DMARC1; p=none; rua=mailto:dmarc@corp.example.co.jp".to_string()),
+        vec!["aspmx.l.google.com".to_string()],
+        vec![],
+        false,
+        &mut findings,
+    );
+    assert_eq!(dns.spf_estimated_lookups, 3);
+    assert_eq!(dns.dmarc_policy, "none (monitor-only)");
+    let names: Vec<&str> = dns.mail_vendors.iter().map(|v| v.vendor.as_str()).collect();
+    assert!(names.contains(&"Arara / repica (アララ メール配信)"));
+    assert!(names.contains(&"SendGrid (Twilio)"));
+    assert!(names.contains(&"Google Workspace"));
+    assert!(findings.iter().any(|f| f.id == "dns-dmarc-none"));
+    assert!(pillar.score < 20);
+
+    let mut clean_findings = Vec::new();
+    let (_dns2, pillar2) = evaluate_dns_records(
+        "strict.example.jp",
+        Some("v=spf1 include:_spf.google.com -all".to_string()),
+        Some("v=DMARC1; p=reject; rua=mailto:dmarc@strict.example.jp".to_string()),
+        vec!["aspmx.l.google.com".to_string()],
+        vec!["0 issue \"letsencrypt.org\"".to_string()],
+        true,
+        &mut clean_findings,
+    );
+    assert_eq!(pillar2.score, 25);
+    assert!(clean_findings.is_empty());
+}

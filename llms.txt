@@ -1,0 +1,23 @@
+# jpshield
+
+> Strictly passive 5-second Japanese web perimeter, 3rd-party supply-chain (JS + SPF/MX contractors), and Post-Quantum TLS (`X25519MLKEM768`) auditor in Rust. Uses only a normal `GET /`, public DNS lookups (`TXT`/`MX`/`CAA`/`_dmarc`/`_mta-sts`), and a native `rustls` (`aws-lc-rs`) TLS handshake — zero active fuzzing or port scanning, safe under Japan's Unauthorized Computer Access Act (不正アクセス禁止法).
+
+Install: download a prebuilt binary from GitHub Releases or run `cargo install --git https://github.com/ronskii2/jpshield`.
+All CLI commands are non-interactive with deterministic exit codes (`0` pass, `1` score below `--fail-below`, `2` error) and `--format json` / `--format markdown` output.
+
+## Agent Audit Skill
+
+- [jpshield Audit Skill](https://raw.githubusercontent.com/ronskii2/jpshield/main/skills/jpshield/SKILL.md): Step-by-step non-interactive procedure for AI coding agents (Claude Code, Codex, Cursor) to run a passive supply-chain, DNS, stack, and Post-Quantum TLS audit and produce prioritized Japanese/English remediations.
+
+## Documentation
+
+- [README (English)](https://raw.githubusercontent.com/ronskii2/jpshield/main/README.md): Overview, install, live verification table across 6 real sites, 4 scoring pillars, and honest boundaries.
+- [README (Japanese / 日本語)](https://raw.githubusercontent.com/ronskii2/jpshield/main/README.ja.md): Full Japanese documentation.
+- [Security Policy](https://raw.githubusercontent.com/ronskii2/jpshield/main/SECURITY.md): Strictly passive legal/safety guarantees and vulnerability reporting.
+- [Contributing Guide](https://raw.githubusercontent.com/ronskii2/jpshield/main/CONTRIBUTING.md): How to add new Japanese web/email vendor signatures and offline tests.
+- [Changelog](https://raw.githubusercontent.com/ronskii2/jpshield/main/CHANGELOG.md): Release history.
+
+## CLI Quick Reference
+
+- `jpshield audit <URL_OR_DOMAIN> [--lang auto|ja|en] [--format text|json|markdown] [--timeout-secs 15] [--fail-below N] [--no-dns] [--no-tls]`
+- `jpshield vendors`
