@@ -203,7 +203,10 @@ pub fn generate_server_config(server: ServerTarget, csp: &str, report: &AuditRep
                 "  # Start with Report-Only; promote to Content-Security-Policy after confirming zero violations\n  Header always set Content-Security-Policy-Report-Only \"{}\"\n",
                 csp
             ));
-            cfg.push_str("  Header edit Set-Cookie ^(.*)$ $1;HttpOnly;Secure;SameSite=Lax\n");
+            cfg.push_str("  # Conditionally append missing cookie flags without duplicating existing attributes\n");
+            cfg.push_str("  Header edit* Set-Cookie \"^((?!;\\s*[Ss]ecure).)*$\" \"$0; Secure\"\n");
+            cfg.push_str("  Header edit* Set-Cookie \"^((?!;\\s*[Hh]ttp[Oo]nly).)*$\" \"$0; HttpOnly\"\n");
+            cfg.push_str("  Header edit* Set-Cookie \"^((?!;\\s*[Ss]ame[Ss]ite=).)*$\" \"$0; SameSite=Lax\"\n");
             cfg.push_str("</IfModule>\n");
             cfg
         }
@@ -338,14 +341,15 @@ pub fn build_ringi_memo_ja(plan: &HardenPlan, report: &AuditReport) -> String {
         .supply_chain
         .as_ref()
         .map(|sc| {
-            if sc.recognized_vendors.is_empty() {
+            let unique: BTreeSet<String> = sc
+                .recognized_vendors
+                .iter()
+                .map(|v| format!("{} ({})", v.vendor, v.host))
+                .collect();
+            if unique.is_empty() {
                 "なし".to_string()
             } else {
-                sc.recognized_vendors
-                    .iter()
-                    .map(|v| format!("{} ({})", v.vendor, v.host))
-                    .collect::<Vec<_>>()
-                    .join("、")
+                unique.into_iter().collect::<Vec<_>>().join("、")
             }
         })
         .unwrap_or_else(|| "未調査".to_string());

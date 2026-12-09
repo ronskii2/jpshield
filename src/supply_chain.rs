@@ -144,12 +144,21 @@ pub fn analyze_supply_chain(
         }
     }
 
-    // Scan inline <script> blocks for async third-party bootstrap URLs (e.g., GTM, KARTE, LINE Tag, Meta Pixel)
-    let inline_script_re = Regex::new(r#"(?is)<script\b[^>]*>(.*?)</script>"#).unwrap();
+    // Scan inline <script> blocks for async third-party bootstrap URLs (e.g., GTM, KARTE, LINE Tag, Meta Pixel).
+    // Skip non-executable JSON/JSON-LD/template tags so SEO metadata never triggers false vendor hits.
+    let inline_script_re = Regex::new(r#"(?is)<script\b([^>]*)>(.*?)</script>"#).unwrap();
+    let non_js_type_re = Regex::new(
+        r#"(?i)\btype\s*=\s*["']?\s*(?:application/(?:ld\+)?json|text/template|text/x-template)"#,
+    )
+    .unwrap();
     let inline_url_re =
         Regex::new(r#"https?://([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})(/[^\s"'`<>)]*)?"#).unwrap();
     for cap in inline_script_re.captures_iter(html) {
-        let body = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        if non_js_type_re.is_match(attrs) {
+            continue;
+        }
+        let body = cap.get(2).map(|m| m.as_str()).unwrap_or("");
         if body.trim().is_empty() {
             continue;
         }
@@ -182,10 +191,15 @@ pub fn analyze_supply_chain(
 
     let mut score: i32 = 25;
 
-    let high_risk_vendors: Vec<&ThirdPartyVendorHit> = recognized_vendors
-        .iter()
-        .filter(|v| v.risk_level == "high")
-        .collect();
+    let high_risk_vendor_names: Vec<String> = {
+        let mut set = BTreeSet::new();
+        for v in &recognized_vendors {
+            if v.risk_level == "high" {
+                set.insert(v.vendor.clone());
+            }
+        }
+        set.into_iter().collect()
+    };
 
     if total_external_scripts > 0 && !csp_restricts_scripts {
         score -= 10;
@@ -236,11 +250,7 @@ pub fn analyze_supply_chain(
         });
     }
 
-    if !high_risk_vendors.is_empty() {
-        let names: Vec<&str> = high_risk_vendors
-            .iter()
-            .map(|v| v.vendor.as_str())
-            .collect();
+    if !high_risk_vendor_names.is_empty() {
         if !csp_restricts_scripts {
             score -= 5;
         }
@@ -256,8 +266,11 @@ pub fn analyze_supply_chain(
                 .to_string(),
             title_ja: "高権限サードパーティJSベンダーを検出（タグマネージャ／CX／決済）"
                 .to_string(),
-            detail_en: format!("Detected: {}", names.join(", ")),
-            detail_ja: format!("検出された高権限ベンダー: {}", names.join(", ")),
+            detail_en: format!("Detected: {}", high_risk_vendor_names.join(", ")),
+            detail_ja: format!(
+                "検出された高権限ベンダー: {}",
+                high_risk_vendor_names.join(", ")
+            ),
             action_en: "Maintain a formal vendor inventory, enforce MFA on tag-manager/CX consoles, and isolate checkout/login pages from marketing tags."
                 .to_string(),
             action_ja: "決済・ログイン画面ではマーケティングタグやCXツールを外し、タグマネージャ管理画面のMFA徹底と外部委託先台帳の管理を行ってください。"

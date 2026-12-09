@@ -13,7 +13,7 @@ use jpshield::report::{compute_grade, format_markdown_report, print_text_report}
 use jpshield::supply_chain::analyze_supply_chain;
 use jpshield::tls_audit::run_tls_audit;
 use jpshield::vendors::{MAIL_VENDORS, WEB_VENDORS};
-use jpshield::web_audit::analyze_web_hygiene;
+use jpshield::web_audit::{analyze_web_hygiene, parse_hsts_max_age};
 
 #[derive(Parser)]
 #[command(
@@ -197,7 +197,8 @@ async fn execute_passive_audit(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .redirect(Policy::limited(5))
+        .cookie_store(true)
+        .redirect(Policy::limited(10))
         .user_agent(format!(
             "jpshield/{} (strictly-passive-audit; +https://github.com/ronskii2/jpshield)",
             env!("CARGO_PKG_VERSION")
@@ -229,7 +230,10 @@ async fn execute_passive_audit(
         &html,
         &mut findings,
     );
-    let hsts_present = web_summary.hsts.is_some();
+    // Treat HSTS max-age=0 (explicitly disabled) or < 180 days as insufficient
+    let hsts_effective = parse_hsts_max_age(web_summary.hsts.as_deref())
+        .map(|m| m >= 15_552_000)
+        .unwrap_or(false);
     let csp_restricts_scripts = web_summary.csp_restricts_scripts;
 
     let (sc_summary, sc_pillar) =
@@ -266,7 +270,7 @@ async fn execute_passive_audit(
             &tls_host,
             tls_port,
             http_redir,
-            hsts_present,
+            hsts_effective,
             timeout_secs,
             &mut findings,
         )

@@ -14,7 +14,7 @@ pub async fn run_dns_audit(
     let domain = registrable_domain(host);
     let resolver = TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default());
 
-    let mut spf_record: Option<String> = None;
+    let mut spf_records: Vec<String> = Vec::new();
     if let Ok(txt) = resolver.txt_lookup(domain.as_str()).await {
         for rec in txt.iter() {
             let joined: String = rec
@@ -22,11 +22,32 @@ pub async fn run_dns_audit(
                 .map(|b| String::from_utf8_lossy(b).to_string())
                 .collect();
             if joined.to_ascii_lowercase().starts_with("v=spf1") {
-                spf_record = Some(joined);
-                break;
+                spf_records.push(joined);
             }
         }
     }
+    if spf_records.len() > 1 {
+        findings.push(AuditFinding {
+            id: "dns-multiple-spf".to_string(),
+            pillar: "dns_email".to_string(),
+            severity: Severity::High,
+            title_en: "Multiple v=spf1 TXT records found (RFC 7208 PermError)".to_string(),
+            title_ja: "SPFレコード (v=spf1) が複数存在します（RFC 7208 PermError）".to_string(),
+            detail_en: format!(
+                "{} publishes {} separate v=spf1 TXT records; receivers must fail SPF with PermError.",
+                domain,
+                spf_records.len()
+            ),
+            detail_ja: format!(
+                "{} に {} 件の v=spf1 レコードが存在し、受信サーバーで SPF 検証がエラーになります。",
+                domain,
+                spf_records.len()
+            ),
+            action_en: "Merge all authorized senders into a single v=spf1 TXT record.".to_string(),
+            action_ja: "すべての送信元を1本の v=spf1 TXT レコードに統合してください。".to_string(),
+        });
+    }
+    let spf_record = spf_records.into_iter().next();
 
     let mut dmarc_record: Option<String> = None;
     let dmarc_name = format!("_dmarc.{}", domain);

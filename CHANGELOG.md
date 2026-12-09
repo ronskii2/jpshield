@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1] - 2026-12-09
+
+### Fixed
+- **Zero prose false positives in stack fingerprinting:** `fingerprint_japanese_stack` now inspects only technical artifacts (HTTP headers, cookie names, `<meta name="generator">`, and asset `<script>`/`<link>`/`<img>` URLs) instead of raw HTML body text — mentioning competitor names like `ColorMe`, `kintone`, or `futureshop` in page copy no longer triggers false stack matches.
+- **Ignore non-executable JSON-LD `<script type="application/ld+json">`:** SEO metadata linking to social profiles (`facebook.com`, `rakuten.co.jp`, etc.) no longer falsely triggers JS vendor rules; tightened vendor host suffixes to actual SDK/script domains and deduplicated high-risk vendor names in findings and Ringi memos.
+- **HSTS `max-age=0` detection:** Parses `max-age=<seconds>` instead of merely checking header presence, so `Strict-Transport-Security: max-age=0` (which disables HSTS) is accurately flagged.
+- **Multiple `v=spf1` TXT record detection:** Flags duplicate SPF records (`dns-multiple-spf`, RFC 7208 PermError).
+- **Safe Apache `Set-Cookie` hardening & cookie-aware redirects:** Apache `harden` uses conditional `Header edit* Set-Cookie` to avoid duplicating flags, and HTTP client enables `cookie_store(true)` with redirect limit 10 (fixing cookie-based login redirects like `www.chatwork.com`).
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

@@ -2,7 +2,7 @@ use jpshield::dns_audit::evaluate_dns_records;
 use jpshield::harden::{build_harden_plan, ServerTarget};
 use jpshield::model::{AuditFinding, AuditReport, TlsSummary};
 use jpshield::supply_chain::{analyze_supply_chain, registrable_domain};
-use jpshield::web_audit::analyze_web_hygiene;
+use jpshield::web_audit::{analyze_web_hygiene, parse_hsts_max_age};
 use reqwest::header::{HeaderMap, HeaderValue};
 use url::Url;
 
@@ -268,4 +268,52 @@ fn test_harden_generates_tailored_configs_and_ringi_memo() {
 
     let caddy = build_harden_plan(&report, ServerTarget::Caddy, vec![], false);
     assert!(caddy.server_config.contains("-X-Powered-By"));
+}
+
+#[test]
+fn test_no_false_positives_on_prose_jsonld_and_hsts_zero() {
+    let mut headers = HeaderMap::new();
+    headers.insert("server", HeaderValue::from_static("Apache"));
+    headers.insert(
+        "strict-transport-security",
+        HeaderValue::from_static("max-age=0; includeSubDomains"),
+    );
+
+    // Prose mentioning competitor names + JSON-LD linking to facebook.com/rakuten.co.jp
+    let html = r#"
+    <!doctype html>
+    <html>
+      <head>
+        <script type="application/ld+json">
+        {"@context":"https://schema.org","sameAs":["https://www.facebook.com/example","https://www.rakuten.co.jp/example"]}
+        </script>
+      </head>
+      <body>
+        <p>EC-CUBE、ColorMe、MakeShop、futureshop、Cybozu kintone、Movable Type との比較ページです。</p>
+        <a href="https://www.sakura.ne.jp/">リンク</a>
+      </body>
+    </html>
+    "#;
+
+    let mut findings = Vec::new();
+    let (web, _) = analyze_web_hygiene(
+        "https://compare.example.co.jp/",
+        200,
+        &headers,
+        html,
+        &mut findings,
+    );
+    // Only Apache header should be detected — NONE of the prose competitor names!
+    assert_eq!(web.detected_stack, vec!["Apache".to_string()]);
+    assert_eq!(parse_hsts_max_age(web.hsts.as_deref()), Some(0));
+
+    let url = Url::parse("https://compare.example.co.jp/").unwrap();
+    let (sc, sc_p) = analyze_supply_chain(&url, html, web.csp_restricts_scripts, &mut findings);
+    assert_eq!(sc.total_external_scripts, 0);
+    assert!(
+        sc.recognized_vendors.is_empty(),
+        "JSON-LD social links must not trigger JS vendors: {:?}",
+        sc.recognized_vendors
+    );
+    assert_eq!(sc_p.score, 25);
 }

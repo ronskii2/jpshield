@@ -13,14 +13,28 @@ fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Strictly passive Japanese stack fingerprinting from normal GET / response headers, cookies, and HTML.
+/// Parse `max-age=<seconds>` from a Strict-Transport-Security header.
+/// Returns `Some(seconds)` if valid, `None` if missing or unparseable.
+pub fn parse_hsts_max_age(hsts: Option<&str>) -> Option<u64> {
+    let raw = hsts?;
+    let re = Regex::new(r"(?i)\bmax-age\s*=\s*(\d+)").unwrap();
+    re.captures(raw)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<u64>().ok())
+}
+
+/// Strictly passive Japanese stack fingerprinting using ONLY technical artifacts
+/// (HTTP headers, cookie names, `<meta name="generator">`, and asset `src`/`href` paths)
+/// — never plain body prose, so mentioning competitor names never triggers false positives.
 pub fn fingerprint_japanese_stack(headers: &HeaderMap, html: &str) -> Vec<String> {
     let mut stack: BTreeSet<String> = BTreeSet::new();
-    let html_lower = html.to_ascii_lowercase();
     let server = header_str(headers, "server")
         .unwrap_or_default()
         .to_ascii_lowercase();
     let powered_by = header_str(headers, "x-powered-by")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let x_gen = header_str(headers, "x-generator")
         .unwrap_or_default()
         .to_ascii_lowercase();
     let cookies: String = headers
@@ -31,60 +45,87 @@ pub fn fingerprint_japanese_stack(headers: &HeaderMap, html: &str) -> Vec<String
         .join("; ")
         .to_ascii_lowercase();
 
-    // Japanese CMS / E-Commerce / SaaS platforms
+    // Extract <meta name="generator" content="..."> values
+    let meta_gen_re = Regex::new(
+        r#"(?is)<meta\b[^>]*name\s*=\s*["']generator["'][^>]*content\s*=\s*["']([^"']+)["']"#,
+    )
+    .unwrap();
+    let meta_gen_rev_re = Regex::new(
+        r#"(?is)<meta\b[^>]*content\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["']generator["']"#,
+    )
+    .unwrap();
+    let mut generators = vec![x_gen];
+    for c in meta_gen_re.captures_iter(html) {
+        if let Some(m) = c.get(1) {
+            generators.push(m.as_str().to_ascii_lowercase());
+        }
+    }
+    for c in meta_gen_rev_re.captures_iter(html) {
+        if let Some(m) = c.get(1) {
+            generators.push(m.as_str().to_ascii_lowercase());
+        }
+    }
+    let gen_joined = generators.join(" | ");
+
+    // Extract asset URLs only from <script src>, <link href>, <img src> (never <a href> or body prose!)
+    let asset_attr_re = Regex::new(
+        r#"(?is)<(?:script|link|img)\b[^>]*\b(?:src|href)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#,
+    )
+    .unwrap();
+    let mut asset_urls = String::new();
+    for c in asset_attr_re.captures_iter(html) {
+        if let Some(m) = c.get(1).or_else(|| c.get(2)).or_else(|| c.get(3)) {
+            asset_urls.push_str(&m.as_str().to_ascii_lowercase());
+            asset_urls.push('\n');
+        }
+    }
+
+    // Japanese CMS / E-Commerce / SaaS platforms (technical artifacts only)
     if cookies.contains("eccube=")
-        || html_lower.contains("/html/template/")
-        || html_lower.contains("ec-cube")
-        || html_lower.contains("eccube")
+        || gen_joined.contains("ec-cube")
+        || asset_urls.contains("/html/template/")
+        || asset_urls.contains("/html/user_data/")
     {
         stack.insert("EC-CUBE".to_string());
     }
-    if html_lower.contains("wp-content/") || html_lower.contains("wp-includes/") {
+    if gen_joined.contains("wordpress")
+        || asset_urls.contains("/wp-content/")
+        || asset_urls.contains("/wp-includes/")
+    {
         stack.insert("WordPress".to_string());
     }
-    if html_lower.contains("usc-e-shop")
-        || html_lower.contains("usces")
-        || cookies.contains("usces_cookie")
-    {
+    if cookies.contains("usces_cookie") || asset_urls.contains("/usc-e-shop/") {
         stack.insert("Welcart (WordPress EC)".to_string());
     }
-    if html_lower.contains("movable type")
-        || header_str(headers, "x-generator")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains("movable type")
-    {
+    if gen_joined.contains("movable type") {
         stack.insert("Movable Type".to_string());
     }
-    if html_lower.contains("basercms") {
+    if gen_joined.contains("basercms") || asset_urls.contains("/baser/") {
         stack.insert("baserCMS".to_string());
     }
-    if html_lower.contains("cybozu") || html_lower.contains("kintone") {
-        stack.insert("Cybozu / kintone".to_string());
-    }
-    if html_lower.contains("studio.site")
-        || html_lower.contains("storage.googleapis.com/studio-design-asset")
-        || html_lower.contains("__nuxt") && html_lower.contains("studio")
+    if asset_urls.contains("storage.googleapis.com/studio-design-asset")
+        || gen_joined.contains("studio")
     {
         stack.insert("STUDIO".to_string());
     }
-    if html_lower.contains("cdn.shopify.com") || header_str(headers, "x-shopid").is_some() {
+    if asset_urls.contains("cdn.shopify.com") || header_str(headers, "x-shopid").is_some() {
         stack.insert("Shopify".to_string());
     }
-    if html_lower.contains("thebase.in") || html_lower.contains("baseec-img") {
+    if asset_urls.contains("baseec-img") || asset_urls.contains("thebase.in/") {
         stack.insert("BASE (ベイス)".to_string());
     }
-    if html_lower.contains("makeshop.jp") || html_lower.contains("makeshop") {
+    if asset_urls.contains("makeshop-multi-images") || asset_urls.contains("makeshop.jp/shopimages")
+    {
         stack.insert("MakeShop".to_string());
     }
-    if html_lower.contains("shop-pro.jp") || html_lower.contains("colorme") {
+    if asset_urls.contains("img.shop-pro.jp") {
         stack.insert("ColorMe Shop".to_string());
     }
-    if html_lower.contains("futureshop") || html_lower.contains("fs2cdn") {
+    if asset_urls.contains("fs2cdn") {
         stack.insert("futureshop".to_string());
     }
 
-    // Hosting / CDN infrastructure
+    // Hosting / CDN infrastructure (headers only)
     if server.contains("cloudflare") || header_str(headers, "cf-ray").is_some() {
         stack.insert("Cloudflare".to_string());
     }
@@ -99,7 +140,7 @@ pub fn fingerprint_japanese_stack(headers: &HeaderMap, html: &str) -> Vec<String
     {
         stack.insert("Fastly".to_string());
     }
-    if server.contains("sakura") || html_lower.contains("sakura.ne.jp") {
+    if server.contains("sakura") {
         stack.insert("Sakura Internet".to_string());
     }
     if server.contains("xserver") {
