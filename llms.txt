@@ -20,4 +20,5 @@ All CLI commands are non-interactive with deterministic exit codes (`0` pass, `1
 ## CLI Quick Reference
 
 - `jpshield audit <URL_OR_DOMAIN> [--lang auto|ja|en] [--format text|json|markdown] [--timeout-secs 15] [--fail-below N] [--no-dns] [--no-tls]`
+- `jpshield harden <URL_OR_DOMAIN> --server nginx|apache|caddy|cloudflare-worker [--ringi] [--no-sri] [--format text|json] [--lang auto|ja|en]`
 - `jpshield vendors`

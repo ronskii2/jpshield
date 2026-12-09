@@ -252,7 +252,12 @@ pub static WEB_VENDORS: &[WebVendor] = &[
         name: "Google reCAPTCHA",
         category: "cdn_security",
         risk_level: "low",
-        domain_suffixes: &["google.com", "gstatic.com", "recaptcha.net"],
+        domain_suffixes: &[
+            "recaptcha.google.com",
+            "www.google.com",
+            "www.gstatic.com",
+            "recaptcha.net",
+        ],
     },
     // --- Public JS CDNs (high risk if loaded without SRI!) ---
     WebVendor {

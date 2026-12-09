@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0] - 2026-12-09
+
+### Added
+- `jpshield harden <URL> --server nginx|apache|caddy|cloudflare-worker [--ringi]`: generates drop-in, zero-origin-code-change hardening configs tailored to the site's discovered Japanese 3rd-party JS vendors (safe `Content-Security-Policy-Report-Only`, HSTS, `nosniff`, `frame-ancestors`, cookie flags, version hiding, Post-Quantum TLS `X25519MLKEM768`).
+- Automatic SHA-384 Subresource Integrity (`integrity="sha384-..."`) calculation for static public CDN scripts (`--no-sri` to disable).
+- Tailored DNS upgrade recommendations (SPF `-all`, step-by-step DMARC `none -> quarantine -> reject`, CAA).
+- `--ringi`: generates a ready-to-use Japanese internal approval proposal memo (社内提案・稟議メモ) with before/after projected score and 10-second rollback plan.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

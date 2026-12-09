@@ -31,6 +31,12 @@ For a human-readable Markdown report ready to share with leadership or security 
 jpshield audit https://TARGET-DOMAIN --format markdown --lang ja > audit-report.md
 ```
 
+To generate a drop-in, zero-origin-code-change hardening config (Nginx, Apache, Caddy, or Cloudflare Worker) with tailored `Content-Security-Policy-Report-Only`, computed SHA-384 SRI tags, DNS upgrade records, and a Japanese internal approval memo (`--ringi`):
+
+```sh
+jpshield harden https://TARGET-DOMAIN --server nginx --ringi --lang ja
+```
+
 ## Step 3: Present Actionable Output
 
 Summarize clearly in the user's language:

@@ -44,6 +44,10 @@
 # 5秒パッシブ監査（日本語レポート）
 jpshield audit https://example.co.jp --lang ja
 
+# アプリ改修ゼロの適用設定を自動生成（Nginx / Apache / Caddy / Cloudflare Worker）＋ SRI自動計算 ＋ 社内稟議メモ
+jpshield harden https://example.co.jp --server nginx --ringi --lang ja
+jpshield harden https://example.co.jp --server cloudflare-worker --lang ja
+
 # JSON出力（AIエージェント・ダッシュボード連携）
 jpshield audit https://example.co.jp --format json
 

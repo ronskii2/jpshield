@@ -1,4 +1,5 @@
 pub mod dns_audit;
+pub mod harden;
 pub mod model;
 pub mod report;
 pub mod supply_chain;

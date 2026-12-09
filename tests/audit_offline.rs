@@ -1,5 +1,6 @@
 use jpshield::dns_audit::evaluate_dns_records;
-use jpshield::model::AuditFinding;
+use jpshield::harden::{build_harden_plan, ServerTarget};
+use jpshield::model::{AuditFinding, AuditReport, TlsSummary};
 use jpshield::supply_chain::{analyze_supply_chain, registrable_domain};
 use jpshield::web_audit::analyze_web_hygiene;
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -170,4 +171,101 @@ fn test_dns_japanese_mail_contractors_and_policies() {
     );
     assert_eq!(pillar2.score, 25);
     assert!(clean_findings.is_empty());
+}
+
+#[test]
+fn test_harden_generates_tailored_configs_and_ringi_memo() {
+    let mut headers = HeaderMap::new();
+    headers.insert("server", HeaderValue::from_static("Apache/2.4.58"));
+    headers.insert("x-powered-by", HeaderValue::from_static("PHP/8.1.27"));
+    headers.append(
+        "set-cookie",
+        HeaderValue::from_static("eccube=abc123; path=/"),
+    );
+
+    let html = r#"
+    <html><head>
+      <script src="https://cdn-blocks.karte.io/12345/builder.js"></script>
+      <script src="https://js.pay.jp/v2/pay.js"></script>
+    </head><body>ok</body></html>
+    "#;
+
+    let mut findings = Vec::new();
+    let (web, web_p) = analyze_web_hygiene(
+        "https://shop.example.co.jp/",
+        200,
+        &headers,
+        html,
+        &mut findings,
+    );
+    let url = Url::parse("https://shop.example.co.jp/").unwrap();
+    let (sc, sc_p) = analyze_supply_chain(&url, html, web.csp_restricts_scripts, &mut findings);
+    let (dns, dns_p) = evaluate_dns_records(
+        "example.co.jp",
+        Some("v=spf1 include:spf.arara.com ~all".to_string()),
+        None,
+        vec![],
+        vec![],
+        false,
+        &mut findings,
+    );
+
+    let report = AuditReport {
+        tool: "jpshield".to_string(),
+        version: "0.2.0".to_string(),
+        target: "https://shop.example.co.jp/".to_string(),
+        passive_only: true,
+        score: 38,
+        max_score: 100,
+        grade: "F".to_string(),
+        elapsed_ms: 120,
+        pillars: vec![sc_p, dns_p, web_p],
+        web: Some(web),
+        supply_chain: Some(sc),
+        dns: Some(dns),
+        tls: Some(TlsSummary {
+            host: "shop.example.co.jp".to_string(),
+            port: 443,
+            connected: true,
+            protocol_version: Some("TLSv1_3".to_string()),
+            cipher_suite: None,
+            key_exchange_group: Some("X25519".to_string()),
+            pq_x25519mlkem768: false,
+            cert_subject: None,
+            cert_issuer: None,
+            cert_days_remaining: Some(60),
+            http_redirects_to_https: Some(true),
+            error: None,
+        }),
+        findings,
+    };
+
+    let nginx = build_harden_plan(&report, ServerTarget::Nginx, vec![], true);
+    assert!(nginx.projected_score > nginx.current_score + 20);
+    assert!(nginx
+        .csp_report_only
+        .contains("https://cdn-blocks.karte.io"));
+    assert!(nginx.csp_report_only.contains("https://js.pay.jp"));
+    assert!(nginx.server_config.contains("X25519MLKEM768:X25519"));
+    assert!(nginx
+        .server_config
+        .contains("Content-Security-Policy-Report-Only"));
+    assert!(nginx
+        .dns_recommendations
+        .iter()
+        .any(|r| r.contains("_dmarc.example.co.jp")));
+    let ringi = nginx.ringi_memo_ja.expect("ringi memo should be present");
+    assert!(ringi.contains("社内提案・稟議メモ"));
+    assert!(ringi.contains("Plaid KARTE"));
+    assert!(ringi.contains("Arara / repica"));
+
+    let cf = build_harden_plan(&report, ServerTarget::CloudflareWorker, vec![], false);
+    assert!(cf.server_config.contains("export default"));
+    assert!(cf.server_config.contains("https://js.pay.jp"));
+
+    let apache = build_harden_plan(&report, ServerTarget::Apache, vec![], false);
+    assert!(apache.server_config.contains("mod_headers.c"));
+
+    let caddy = build_harden_plan(&report, ServerTarget::Caddy, vec![], false);
+    assert!(caddy.server_config.contains("-X-Powered-By"));
 }

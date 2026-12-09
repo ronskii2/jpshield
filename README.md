@@ -54,6 +54,10 @@ cargo build --release   # target/release/jpshield
 # 5-second passive audit in Japanese
 jpshield audit https://example.co.jp --lang ja
 
+# Generate drop-in hardening config (zero backend changes) + SHA-384 SRI + DNS plan + Japanese Ringi memo
+jpshield harden https://example.co.jp --server nginx --ringi --lang ja
+jpshield harden https://example.co.jp --server cloudflare-worker --lang ja
+
 # Machine-readable JSON (for agents & CI dashboards)
 jpshield audit https://example.co.jp --format json
 

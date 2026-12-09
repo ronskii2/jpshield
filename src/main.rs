@@ -7,6 +7,7 @@ use reqwest::redirect::Policy;
 use url::Url;
 
 use jpshield::dns_audit::run_dns_audit;
+use jpshield::harden::{build_harden_plan, compute_sri_hashes, print_harden_plan, ServerTarget};
 use jpshield::model::{AuditFinding, AuditReport, Lang, PillarScore};
 use jpshield::report::{compute_grade, format_markdown_report, print_text_report};
 use jpshield::supply_chain::analyze_supply_chain;
@@ -18,7 +19,7 @@ use jpshield::web_audit::analyze_web_hygiene;
 #[command(
     name = "jpshield",
     version,
-    about = "Strictly passive Japanese web perimeter, 3rd-party supply-chain (JS/SPF/MX), and Post-Quantum TLS (X25519MLKEM768) auditor"
+    about = "Strictly passive Japanese web perimeter, 3rd-party supply-chain (JS/SPF/MX), Post-Quantum TLS (X25519MLKEM768) auditor & drop-in config generator"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -30,6 +31,25 @@ enum OutputFormat {
     Text,
     Json,
     Markdown,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ServerArg {
+    Nginx,
+    Apache,
+    Caddy,
+    CloudflareWorker,
+}
+
+impl From<ServerArg> for ServerTarget {
+    fn from(v: ServerArg) -> Self {
+        match v {
+            ServerArg::Nginx => ServerTarget::Nginx,
+            ServerArg::Apache => ServerTarget::Apache,
+            ServerArg::Caddy => ServerTarget::Caddy,
+            ServerArg::CloudflareWorker => ServerTarget::CloudflareWorker,
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -90,6 +110,44 @@ enum Commands {
         fail_below: Option<u8>,
     },
 
+    /// Generate tailored drop-in hardening configs (Nginx/Apache/Caddy/Cloudflare Worker), SRI hashes, DNS records & Japanese Ringi memo
+    Harden {
+        /// Domain or URL to inspect passively and generate hardening configs for
+        target: String,
+
+        /// Target web server or edge platform for the drop-in config
+        #[arg(short, long, value_enum, default_value_t = ServerArg::Nginx)]
+        server: ServerArg,
+
+        /// Output format (text or json)
+        #[arg(short, long, value_enum, default_value_t = OutputFormat::Text)]
+        format: OutputFormat,
+
+        /// Output language (auto detects LANG=ja*)
+        #[arg(short, long, value_enum, default_value_t = LangArg::Auto)]
+        lang: LangArg,
+
+        /// Request / handshake timeout in seconds
+        #[arg(long, default_value_t = 15)]
+        timeout_secs: u64,
+
+        /// Skip fetching public CDN scripts to compute SHA-384 SRI integrity attributes
+        #[arg(long)]
+        no_sri: bool,
+
+        /// Include a Japanese internal approval proposal memo (社内稟議・提案メモ)
+        #[arg(long)]
+        ringi: bool,
+
+        /// Skip DNS audit
+        #[arg(long)]
+        no_dns: bool,
+
+        /// Skip TLS probe
+        #[arg(long)]
+        no_tls: bool,
+    },
+
     /// List built-in Japanese & global 3rd-party web and email vendor signatures
     Vendors,
 }
@@ -121,6 +179,139 @@ async fn check_http_redirect(host: &str, timeout_secs: u64) -> Option<bool> {
         }
     }
     Some(false)
+}
+
+async fn execute_passive_audit(
+    target: &str,
+    timeout_secs: u64,
+    no_dns: bool,
+    no_tls: bool,
+) -> Result<AuditReport, String> {
+    let start = Instant::now();
+    let target_url = normalize_target_url(target)?;
+    let host = target_url
+        .host_str()
+        .ok_or_else(|| "target URL has no host".to_string())?
+        .to_string();
+    let tls_port = target_url.port().unwrap_or(443);
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(Policy::limited(5))
+        .user_agent(format!(
+            "jpshield/{} (strictly-passive-audit; +https://github.com/ronskii2/jpshield)",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+        .map_err(|e| format!("HTTP client error: {}", e))?;
+
+    let resp = client
+        .get(target_url.clone())
+        .send()
+        .await
+        .map_err(|e| format!("fetch error for {}: {}", target_url, e))?;
+
+    let final_url = resp.url().clone();
+    let status_code = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let html = resp
+        .text()
+        .await
+        .map_err(|e| format!("body read error: {}", e))?;
+
+    let mut findings: Vec<AuditFinding> = Vec::new();
+    let mut pillars: Vec<PillarScore> = Vec::new();
+
+    let (web_summary, web_pillar) = analyze_web_hygiene(
+        final_url.as_str(),
+        status_code,
+        &headers,
+        &html,
+        &mut findings,
+    );
+    let hsts_present = web_summary.hsts.is_some();
+    let csp_restricts_scripts = web_summary.csp_restricts_scripts;
+
+    let (sc_summary, sc_pillar) =
+        analyze_supply_chain(&final_url, &html, csp_restricts_scripts, &mut findings);
+    pillars.push(sc_pillar);
+
+    let dns_summary = if no_dns {
+        pillars.push(PillarScore {
+            name: "dns_email".to_string(),
+            score: 0,
+            max: 25,
+            skipped: true,
+        });
+        None
+    } else {
+        let (d_sum, d_pil) =
+            run_dns_audit(final_url.host_str().unwrap_or(&host), &mut findings).await;
+        pillars.push(d_pil);
+        Some(d_sum)
+    };
+
+    let tls_summary = if no_tls || final_url.scheme() != "https" {
+        pillars.push(PillarScore {
+            name: "tls_transport".to_string(),
+            score: 0,
+            max: 25,
+            skipped: true,
+        });
+        None
+    } else {
+        let tls_host = final_url.host_str().unwrap_or(&host).to_string();
+        let http_redir = check_http_redirect(&tls_host, timeout_secs).await;
+        let (t_sum, t_pil) = run_tls_audit(
+            &tls_host,
+            tls_port,
+            http_redir,
+            hsts_present,
+            timeout_secs,
+            &mut findings,
+        )
+        .await;
+        pillars.push(t_pil);
+        Some(t_sum)
+    };
+
+    pillars.push(web_pillar);
+
+    let raw_score: u32 = pillars
+        .iter()
+        .filter(|p| !p.skipped)
+        .map(|p| p.score as u32)
+        .sum();
+    let raw_max: u32 = pillars
+        .iter()
+        .filter(|p| !p.skipped)
+        .map(|p| p.max as u32)
+        .sum();
+    let norm_score = if raw_max > 0 {
+        ((raw_score as f64 / raw_max as f64) * 100.0).round() as u8
+    } else {
+        0
+    };
+    let grade = compute_grade(norm_score, 100);
+
+    findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.id.cmp(&b.id)));
+
+    Ok(AuditReport {
+        tool: "jpshield".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        target: final_url.to_string(),
+        passive_only: true,
+        score: norm_score,
+        max_score: 100,
+        grade,
+        elapsed_ms: start.elapsed().as_millis(),
+        pillars,
+        web: Some(web_summary),
+        supply_chain: Some(sc_summary),
+        dns: dns_summary,
+        tls: tls_summary,
+        findings,
+    })
 }
 
 #[tokio::main]
@@ -163,155 +354,12 @@ async fn main() {
             fail_below,
         } => {
             let lang = lang.resolve();
-            let start = Instant::now();
-            let target_url = match normalize_target_url(&target) {
-                Ok(u) => u,
+            let report = match execute_passive_audit(&target, timeout_secs, no_dns, no_tls).await {
+                Ok(r) => r,
                 Err(e) => {
                     eprintln!("jpshield error: {}", e);
                     process::exit(2);
                 }
-            };
-            let host = match target_url.host_str() {
-                Some(h) => h.to_string(),
-                None => {
-                    eprintln!("jpshield error: target URL has no host");
-                    process::exit(2);
-                }
-            };
-            let tls_port = target_url.port().unwrap_or(443);
-
-            let client = match reqwest::Client::builder()
-                .timeout(Duration::from_secs(timeout_secs))
-                .redirect(Policy::limited(5))
-                .user_agent(format!(
-                    "jpshield/{} (strictly-passive-audit; +https://github.com/ronskii2/jpshield)",
-                    env!("CARGO_PKG_VERSION")
-                ))
-                .build()
-            {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("jpshield HTTP client error: {}", e);
-                    process::exit(2);
-                }
-            };
-
-            let resp = match client.get(target_url.clone()).send().await {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("jpshield fetch error for {}: {}", target_url, e);
-                    process::exit(2);
-                }
-            };
-
-            let final_url = resp.url().clone();
-            let status_code = resp.status().as_u16();
-            let headers = resp.headers().clone();
-            let html = match resp.text().await {
-                Ok(body) => body,
-                Err(e) => {
-                    eprintln!("jpshield body read error: {}", e);
-                    process::exit(2);
-                }
-            };
-
-            let mut findings: Vec<AuditFinding> = Vec::new();
-            let mut pillars: Vec<PillarScore> = Vec::new();
-
-            // Pillar 4: Web hygiene & Japanese stack
-            let (web_summary, web_pillar) = analyze_web_hygiene(
-                final_url.as_str(),
-                status_code,
-                &headers,
-                &html,
-                &mut findings,
-            );
-            let hsts_present = web_summary.hsts.is_some();
-            let csp_restricts_scripts = web_summary.csp_restricts_scripts;
-
-            // Pillar 1: 3rd-party web supply-chain
-            let (sc_summary, sc_pillar) =
-                analyze_supply_chain(&final_url, &html, csp_restricts_scripts, &mut findings);
-            pillars.push(sc_pillar);
-
-            // Pillar 2: DNS email & contractor supply-chain
-            let dns_summary = if no_dns {
-                pillars.push(PillarScore {
-                    name: "dns_email".to_string(),
-                    score: 0,
-                    max: 25,
-                    skipped: true,
-                });
-                None
-            } else {
-                let (d_sum, d_pil) =
-                    run_dns_audit(final_url.host_str().unwrap_or(&host), &mut findings).await;
-                pillars.push(d_pil);
-                Some(d_sum)
-            };
-
-            // Pillar 3: TLS & Post-Quantum X25519MLKEM768
-            let tls_summary = if no_tls || final_url.scheme() != "https" {
-                pillars.push(PillarScore {
-                    name: "tls_transport".to_string(),
-                    score: 0,
-                    max: 25,
-                    skipped: true,
-                });
-                None
-            } else {
-                let tls_host = final_url.host_str().unwrap_or(&host).to_string();
-                let http_redir = check_http_redirect(&tls_host, timeout_secs).await;
-                let (t_sum, t_pil) = run_tls_audit(
-                    &tls_host,
-                    tls_port,
-                    http_redir,
-                    hsts_present,
-                    timeout_secs,
-                    &mut findings,
-                )
-                .await;
-                pillars.push(t_pil);
-                Some(t_sum)
-            };
-
-            pillars.push(web_pillar);
-
-            let raw_score: u32 = pillars
-                .iter()
-                .filter(|p| !p.skipped)
-                .map(|p| p.score as u32)
-                .sum();
-            let raw_max: u32 = pillars
-                .iter()
-                .filter(|p| !p.skipped)
-                .map(|p| p.max as u32)
-                .sum();
-            let norm_score = if raw_max > 0 {
-                ((raw_score as f64 / raw_max as f64) * 100.0).round() as u8
-            } else {
-                0
-            };
-            let grade = compute_grade(norm_score, 100);
-
-            // Sort findings highest severity first
-            findings.sort_by(|a, b| b.severity.cmp(&a.severity).then(a.id.cmp(&b.id)));
-
-            let report = AuditReport {
-                tool: "jpshield".to_string(),
-                version: env!("CARGO_PKG_VERSION").to_string(),
-                target: final_url.to_string(),
-                passive_only: true,
-                score: norm_score,
-                max_score: 100,
-                grade,
-                elapsed_ms: start.elapsed().as_millis(),
-                pillars,
-                web: Some(web_summary),
-                supply_chain: Some(sc_summary),
-                dns: dns_summary,
-                tls: tls_summary,
-                findings,
             };
 
             match format {
@@ -329,6 +377,44 @@ async fn main() {
                 if report.score < min {
                     process::exit(1);
                 }
+            }
+        }
+
+        Commands::Harden {
+            target,
+            server,
+            format,
+            lang,
+            timeout_secs,
+            no_sri,
+            ringi,
+            no_dns,
+            no_tls,
+        } => {
+            let lang = lang.resolve();
+            let report = match execute_passive_audit(&target, timeout_secs, no_dns, no_tls).await {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("jpshield error: {}", e);
+                    process::exit(2);
+                }
+            };
+
+            let sri = if no_sri {
+                Vec::new()
+            } else {
+                compute_sri_hashes(&report, timeout_secs).await
+            };
+            let plan = build_harden_plan(&report, server.into(), sri, ringi);
+
+            match format {
+                OutputFormat::Json => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string())
+                    );
+                }
+                OutputFormat::Text | OutputFormat::Markdown => print_harden_plan(&plan, lang),
             }
         }
     }

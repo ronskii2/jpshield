@@ -1,13 +1,14 @@
 [package]
 name = "jpshield"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Strictly passive Japanese web perimeter, 3rd-party supply-chain (JS/SPF/MX), and Post-Quantum TLS (X25519MLKEM768) auditor"
+description = "Strictly passive Japanese web perimeter, 3rd-party supply-chain (JS/SPF/MX), Post-Quantum TLS (X25519MLKEM768) auditor & drop-in config generator"
 license = "MIT OR Apache-2.0"
 keywords = ["security", "japan", "supply-chain", "post-quantum", "audit"]
 categories = ["command-line-utilities", "web-programming"]
 
 [dependencies]
+base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
 colored = "2.1"
 hickory-resolver = "0.24"
@@ -16,6 +17,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 url = "2.5"
